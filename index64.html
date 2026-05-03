@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>True Body Data Stream</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000000;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        /* Girdileri gizle */
+        #input_video, #mask_canvas {
+            display: none;
+        }
+
+        canvas {
+            position: absolute;
+            left: 0; top: 0;
+            width: 100%; height: 100%;
+        }
+
+        #loading {
+            position: absolute;
+            color: #ccc;
+            font-family: 'Helvetica Neue', sans-serif;
+            font-weight: 300;
+            font-size: 14px;
+            letter-spacing: 2px;
+            z-index: 10;
+            text-transform: uppercase;
+            animation: breathe 2s infinite;
+        }
+
+        @keyframes breathe {
+            0%, 100% { opacity: 0.6; }
+            50% { opacity: 1; }
+        }
+    </style>
+    <!-- MediaPipe Selfie Segmentation -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loading">Beden Taranıyor // Voxel Verisi İşleniyor...</div>
+    
+    <video id="input_video"></video>
+    <!-- Maskeyi okumak için küçük, gizli bir canvas -->
+    <canvas id="mask_canvas"></canvas>
+    <!-- Sanatı çizmek için tam ekran canvas -->
+    <canvas id="output_canvas"></canvas>
+
+<script>
+    const videoElement = document.getElementById('input_video');
+    const maskCanvas = document.getElementById('mask_canvas');
+    const maskCtx = maskCanvas.getContext('2d');
+    const outputCanvas = document.getElementById('output_canvas');
+    const ctx = outputCanvas.getContext('2d');
+    const loadingMsg = document.getElementById('loading');
+
+    // --- PERFORMANS VE GÖRÜNTÜ AYARLARI ---
+    const MASK_WIDTH = 160;  // Analiz çözünürlüğü (Düşük tutarak performansı koruyoruz)
+    const MASK_HEIGHT = 90;
+    
+    let particles = [];
+    const MAX_PARTICLES = 10000; // Çok yoğun parçacık sayısı
+    const PARTICLE_SPEED = 2.5;  // Akış hızı
+    const PARTICLE_LIFE_DECAY = 0.01; // İz uzunluğu
+    
+    // Canvas Boyutları
+    function resizeCanvas() {
+        outputCanvas.width = window.innerWidth;
+        outputCanvas.height = window.innerHeight;
+        // Maske canvası sabit ve küçük kalır, hızlı okuma için
+        maskCanvas.width = MASK_WIDTH;
+        maskCanvas.height = MASK_HEIGHT;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // --- PARÇACIK SİSTEMİ ---
+    class Particle {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.life = 1.0;
+            this.size = Math.random() * 1.5 + 0.5; // İnce toz zerrecikleri
+            this.vx = PARTICLE_SPEED + (Math.random() - 0.5); // Hızda hafif varyasyon
+            this.vy = (Math.random() - 0.5) * 0.5; // Çok hafif titreme
+        }
+
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            this.life -= PARTICLE_LIFE_DECAY;
+        }
+
+        draw(c) {
+            // "Veri" hissi için kare veya daire kullanabiliriz. Daire daha organik.
+            c.fillStyle = `rgba(255, 255, 255, ${this.life})`;
+            c.beginPath();
+            c.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+            c.fill();
+        }
+    }
+
+    // --- MEDIAPIPE SELFIE SEGMENTATION ---
+    // Bu model iskeleti değil, pikselleri (maskeyi) verir.
+    
+    function onResults(results) {
+        loadingMsg.style.display = 'none';
+
+        // 1. Segmentasyon maskesini küçük canvas'a çiz
+        maskCtx.clearRect(0, 0, MASK_WIDTH, MASK_HEIGHT);
+        maskCtx.drawImage(results.segmentationMask, 0, 0, MASK_WIDTH, MASK_HEIGHT);
+
+        // 2. Piksel verisini oku
+        // Bu işlem CPU kullanır, o yüzden MASK_WIDTH küçük olmalı.
+        const imageData = maskCtx.getImageData(0, 0, MASK_WIDTH, MASK_HEIGHT);
+        const data = imageData.data;
+
+        // 3. Pikselleri tara ve rastgele parçacık üret
+        // Her karede tüm vücudu değil, rastgele noktaları örnekliyoruz.
+        const spawnCount = 400; // Her karede eklenecek yeni parçacık sayısı
+
+        for (let i = 0; i < spawnCount; i++) {
+            // Rastgele bir koordinat seç
+            const rx = Math.floor(Math.random() * MASK_WIDTH);
+            const ry = Math.floor(Math.random() * MASK_HEIGHT);
+            
+            // Piksel dizisindeki index (RGBA olduğu için 4 ile çarpılır)
+            // Aynalama yapmak için x eksenini ters çeviriyoruz: (MASK_WIDTH - 1 - rx)
+            const pixelIndex = (ry * MASK_WIDTH + (MASK_WIDTH - 1 - rx)) * 4;
+            
+            // Maske şeffaflığı (Alpha kanalı yerine segmentasyon değerine bakıyoruz)
+            // MediaPipe segmentation maskesinde genellikle veri tek kanalda veya alpha'da gelir.
+            // Burada maskeyi canvasa çizdiğimiz için, siyah/beyaz (veya şeffaf) olarak gelir.
+            // Segmentation maskesinde 'insan' olan yerler doludur.
+            
+            const opacity = data[pixelIndex + 3]; // Alpha kanalı
+            const isBody = data[pixelIndex] > 0 || opacity > 0; // Modelin çıktısına göre değişebilir
+
+            // Eğer bu piksel vücuda aitse (maske değeri yüksekse)
+            // Not: MediaPipe Segmentation maskesi çizildiğinde insan olan yerler renklidir.
+            if (data[pixelIndex] > 100 || data[pixelIndex+3] > 100) { // Basit eşik değeri
+                
+                // Koordinatı ana ekran boyutuna ölçekle
+                const finalX = (rx / MASK_WIDTH) * outputCanvas.width;
+                const finalY = (ry / MASK_HEIGHT) * outputCanvas.height;
+
+                particles.push(new Particle(finalX, finalY));
+            }
+        }
+    }
+
+    const selfieSegmentation = new SelfieSegmentation({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${file}`;
+    }});
+
+    selfieSegmentation.setOptions({
+        modelSelection: 1, // 0: general, 1: landscape (daha iyi performans/kalite dengesi)
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    selfieSegmentation.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => {
+            await selfieSegmentation.send({image: videoElement});
+        },
+        width: 640, // İşleme çözünürlüğü
+        height: 360
+    });
+    camera.start();
+
+    // --- ANİMASYON DÖNGÜSÜ ---
+    function animate() {
+        // Tam temizlik
+        ctx.fillStyle = 'black';
+        ctx.fillRect(0, 0, outputCanvas.width, outputCanvas.height);
+
+        // Glow efekti
+        ctx.globalCompositeOperation = 'lighter';
+
+        for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.update();
+            p.draw(ctx);
+
+            if (p.life <= 0) {
+                particles.splice(i, 1);
+            }
+        }
+
+        // Fazla parçacıkları sil
+        if (particles.length > MAX_PARTICLES) {
+            particles.splice(0, particles.length - MAX_PARTICLES);
+        }
+
+        ctx.globalCompositeOperation = 'source-over';
+        requestAnimationFrame(animate);
+    }
+
+    animate();
+
+</script>
+</body>
+</html>
